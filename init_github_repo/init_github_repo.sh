@@ -1,42 +1,57 @@
+
 #!/usr/bin/env bash
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
 Usage:
-  init_github_repo.sh <repo-name> [options]
+  init_github_repo.sh <project-directory> [options]
 
 Options:
-  --owner <github-username-or-org>   GitHub owner for remote URL
-  --auto-create                      Create the GitHub repo with gh and push immediately
-  --public                           Create the repo as public when used with --auto-create
-  --private                          Create the repo as private when used with --auto-create (default)
-  --deploy-key                       Create a repo-specific deploy key locally
-  --readme-title <title>             README title override
-  -h, --help                         Show this help
+  --owner <username-or-org>  GitHub owner (default: authenticated user)
+  --name <repo-name>         GitHub repo name (default: folder name)
+  --public                   Create public repository
+  --private                  Create private repository (default)
+  --auto-create              Accepted for backward compatibility
+  --deploy-key               Create and register a writable SSH deploy key
+  --readme-title <title>     Title if README.md needs creating
+  --no-readme                Do not create a README.md
+  --no-gitignore             Do not create a .gitignore
+  --no-push                  Create/configure but do not push
+  -h, --help                 Show help
 
 Examples:
-  init_github_repo.sh my-project --owner wrightwells
-  init_github_repo.sh my-project --owner wrightwells --deploy-key
-  init_github_repo.sh my-project --owner wrightwells --auto-create --private
+  init_github_repo.sh . --owner wrightwells
+  init_github_repo.sh ~/src/my-app --owner wrightwells
+  init_github_repo.sh /opt/projects/my-app --public
+  init_github_repo.sh . --name different-repo-name
+  init_github_repo.sh . --deploy-key
 USAGE
 }
 
 err() {
-  printf 'Error: %s\n' "$*" >&2
+  printf 'ERROR: %s\n' "$*" >&2
   exit 1
 }
 
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || err "Required command not found: $1"
+info() {
+  printf '\n==> %s\n' "$*"
 }
 
-repo_name=""
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 ||
+    err "Missing required command: $1"
+}
+
+project_dir=""
 owner=""
-auto_create=false
+repo_name=""
 visibility="private"
-create_deploy_key=false
+deploy_key=false
 readme_title=""
+create_readme=true
+create_gitignore=true
+push_changes=true
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -44,13 +59,16 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
-    --owner)
+    --owner|--name|--readme-title)
+      option="$1"
       shift
-      [[ $# -gt 0 ]] || err "--owner requires a value"
-      owner="$1"
-      ;;
-    --auto-create)
-      auto_create=true
+      [[ $# -gt 0 && -n "$1" ]] ||
+        err "$option requires a value"
+      case "$option" in
+        --owner) owner="$1" ;;
+        --name) repo_name="$1" ;;
+        --readme-title) readme_title="$1" ;;
+      esac
       ;;
     --public)
       visibility="public"
@@ -58,194 +76,333 @@ while [[ $# -gt 0 ]]; do
     --private)
       visibility="private"
       ;;
-    --deploy-key)
-      create_deploy_key=true
+    --auto-create)
+      # Creation is now automatic.
       ;;
-    --readme-title)
-      shift
-      [[ $# -gt 0 ]] || err "--readme-title requires a value"
-      readme_title="$1"
+    --deploy-key)
+      deploy_key=true
+      ;;
+    --no-readme)
+      create_readme=false
+      ;;
+    --no-gitignore)
+      create_gitignore=false
+      ;;
+    --no-push)
+      push_changes=false
       ;;
     --*)
       err "Unknown option: $1"
       ;;
     *)
-      if [[ -z "$repo_name" ]]; then
-        repo_name="$1"
+      if [[ -z "$project_dir" ]]; then
+        project_dir="$1"
       else
         err "Unexpected argument: $1"
       fi
       ;;
   esac
-  shift || true
+  shift
 done
 
-[[ -n "$repo_name" ]] || {
+[[ -n "$project_dir" ]] || {
   usage
   exit 1
 }
 
 need_cmd git
-need_cmd ssh-keygen
+need_cmd gh
 
-if ! git config --global user.name >/dev/null 2>&1; then
-  err 'Git user.name is not set. Run: git config --global user.name "Your Name"'
-fi
-if ! git config --global user.email >/dev/null 2>&1; then
-  err 'Git user.email is not set. Run: git config --global user.email "you@example.com"'
+if [[ "$deploy_key" == true ]]; then
+  need_cmd ssh-keygen
 fi
 
-repo_dir="$HOME/src/$repo_name"
-mkdir -p "$HOME/src"
+# Resolve the existing project directory.
+[[ -d "$project_dir" ]] ||
+  err "Project directory does not exist: $project_dir"
 
-if [[ -e "$repo_dir" && -n "$(find "$repo_dir" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
-  err "Directory already exists and is not empty: $repo_dir"
+project_dir="$(cd "$project_dir" && pwd -P)"
+folder_name="$(basename "$project_dir")"
+
+[[ -n "$repo_name" ]] || repo_name="$folder_name"
+[[ -n "$readme_title" ]] || readme_title="$repo_name"
+
+# Validate GitHub identifiers.
+[[ "$repo_name" =~ ^[a-zA-Z0-9._-]+$ ]] ||
+  err "Invalid GitHub repository name: $repo_name"
+
+[[ "$repo_name" != "." && "$repo_name" != ".." ]] ||
+  err "Invalid repository name"
+
+info "Checking GitHub authentication"
+
+gh auth status >/dev/null 2>&1 ||
+  err "GitHub CLI not authenticated. Run: gh auth login"
+
+if [[ -z "$owner" ]]; then
+  owner="$(gh api user --jq .login)"
 fi
-mkdir -p "$repo_dir"
-cd "$repo_dir"
 
-if [[ ! -d .git ]]; then
-  git init
+[[ "$owner" =~ ^[a-zA-Z0-9-]+$ ]] ||
+  err "Invalid GitHub owner: $owner"
+
+full_repo="${owner}/${repo_name}"
+
+info "Project: $project_dir"
+echo "GitHub: $full_repo"
+echo "Visibility for new repository: $visibility"
+
+cd "$project_dir"
+
+# Ensure we are not inside a different parent repository.
+if git rev-parse --is-inside-work-tree \
+    >/dev/null 2>&1; then
+
+  git_root="$(git rev-parse --show-toplevel)"
+  [[ "$git_root" == "$project_dir" ]] ||
+    err "Directory belongs to parent Git repository: $git_root"
+
+  info "Existing Git repository detected"
+else
+  info "Initialising Git repository"
+  git init -b main
 fi
 
-if [[ -z "$readme_title" ]]; then
-  readme_title="$repo_name"
+# Make sure the repository is not a bare Git repository.
+[[ "$(git rev-parse --is-bare-repository)" == "false" ]] ||
+  err "Bare repositories are not supported"
+
+# Check commit identity, allowing local or global config.
+git config user.name >/dev/null ||
+  err 'Set Git user.name first'
+
+git config user.email >/dev/null ||
+  err 'Set Git user.email first'
+
+# README - never overwrite existing content.
+if [[ "$create_readme" == true && ! -e README.md ]]; then
+  info "Creating README.md"
+  printf '# %s\n\nProject repository.\n' \
+    "$readme_title" > README.md
 fi
 
-cat > README.md <<EOF2
-# $readme_title
+# Gitignore - never overwrite an existing file.
+if [[ "$create_gitignore" == true &&
+      ! -e .gitignore ]]; then
 
-Initial repository setup.
-EOF2
+  info "Creating .gitignore"
 
-cat > .gitignore <<'EOF2'
-# OS / editor
+  cat > .gitignore <<'EOF'
+# Operating systems
 .DS_Store
 Thumbs.db
-*.swp
-*.swo
+
+# Editors
 .vscode/
 .idea/
+*.swp
+*.swo
 
-# Environment / secrets
+# Environment variables and secrets
 .env
 .env.*
+!.env.example
+!.env.sample
 *.local
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Node.js
+node_modules/
+npm-debug.log*
+dist/
+build/
 
 # Logs
 *.log
-EOF2
+logs/
 
-git add README.md .gitignore
+# Temporary files
+tmp/
+temp/
+.cache/
+EOF
+fi
 
-if git diff --cached --quiet; then
-  echo "Nothing new to commit."
+info "Checking project files"
+
+# Show a preview of the files Git considers untracked.
+git status --short
+
+# Stage the existing project.
+# This honours .gitignore and any existing exclusion rules.
+git add -A
+
+if ! git diff --cached --quiet; then
+  info "Creating Git commit"
+  git commit -m "Initial project import / update"
 else
-  git commit -m "Initial commit"
+  info "No new changes to commit"
 fi
 
-git branch -M main
+# Ensure there is at least one commit.
+git rev-parse --verify HEAD >/dev/null 2>&1 ||
+  err "No commits found. Add project files before pushing."
 
-remote_added=false
-if [[ -n "$owner" ]]; then
-  remote_url="git@github.com:${owner}/${repo_name}.git"
-  if git remote get-url origin >/dev/null 2>&1; then
-    git remote set-url origin "$remote_url"
-  else
-    git remote add origin "$remote_url"
-  fi
-  remote_added=true
+# Preserve an existing branch and its history.
+branch="$(git branch --show-current)"
+
+[[ -n "$branch" ]] ||
+  err "Detached HEAD detected. Check out a branch first."
+
+info "Using branch: $branch"
+
+# Check whether the remote GitHub repository exists.
+info "Checking GitHub repository"
+
+if gh repo view "$full_repo" >/dev/null 2>&1; then
+  info "GitHub repository already exists: $full_repo"
+else
+  info "Creating GitHub repository: $full_repo"
+
+  gh repo create "$full_repo" \
+    "--$visibility"
+
+  info "GitHub repository created"
 fi
 
-deploy_key_path="$HOME/.ssh/${repo_name}_deploy_key"
-if [[ "$create_deploy_key" == true ]]; then
-  if [[ -e "$deploy_key_path" || -e "${deploy_key_path}.pub" ]]; then
-    echo "Deploy key already exists at ${deploy_key_path}"
-  else
-    ssh-keygen -t ed25519 -C "${repo_name} deploy key" -f "$deploy_key_path" -N ""
-    chmod 600 "$deploy_key_path"
-    chmod 644 "${deploy_key_path}.pub"
-    echo
-    echo "Deploy public key created at: ${deploy_key_path}.pub"
-    echo "Add this in GitHub: Repo -> Settings -> Deploy keys -> Add deploy key"
-    echo
-    cat "${deploy_key_path}.pub"
-    echo
-  fi
+remote_url="git@github.com:${full_repo}.git"
 
-  ssh_config="$HOME/.ssh/config"
+# Optional repository-specific SSH deploy key.
+if [[ "$deploy_key" == true ]]; then
+
+  info "Configuring SSH deploy key"
+
   mkdir -p "$HOME/.ssh"
+  chmod 700 "$HOME/.ssh"
+
+  key_name="${owner}_${repo_name}_deploy_key"
+  key_path="$HOME/.ssh/$key_name"
+  ssh_config="$HOME/.ssh/config"
+  host_alias="github-${owner}-${repo_name}"
+
+  if [[ ! -f "$key_path" ]]; then
+    ssh-keygen \
+      -t ed25519 \
+      -C "${full_repo} deploy key" \
+      -f "$key_path" \
+      -N ""
+  fi
+
+  [[ -f "${key_path}.pub" ]] ||
+    err "Deploy public key is missing"
+
+  chmod 600 "$key_path"
+  chmod 644 "${key_path}.pub"
+
+  # Check whether this key is already installed.
+  public_key="$(cat "${key_path}.pub")"
+
+  existing_keys="$(
+    gh repo deploy-key list \
+      --repo "$full_repo" \
+      --json key \
+      --jq '.[].key'
+  )"
+
+  if grep -Fxq "$public_key" <<< "$existing_keys"; then
+    info "Deploy key already registered"
+  else
+    info "Registering writable deploy key"
+
+    gh repo deploy-key add "${key_path}.pub" \
+      --repo "$full_repo" \
+      --title "$key_name" \
+      --allow-write
+  fi
+
   touch "$ssh_config"
   chmod 600 "$ssh_config"
-  host_alias="github-${repo_name}"
-  if ! grep -q "^Host ${host_alias}$" "$ssh_config"; then
-    cat >> "$ssh_config" <<EOF2
+
+  # Avoid modifying an existing host definition.
+  if ! grep -Eq \
+      "^[[:space:]]*Host[[:space:]]+${host_alias}([[:space:]]|$)" \
+      "$ssh_config"; then
+
+    cat >> "$ssh_config" <<EOF
 
 Host ${host_alias}
   HostName github.com
   User git
-  IdentityFile ${deploy_key_path}
+  IdentityFile ${key_path}
   IdentitiesOnly yes
-EOF2
+EOF
   fi
 
-  if [[ -n "$owner" ]]; then
-    deploy_remote_url="git@${host_alias}:${owner}/${repo_name}.git"
-    if git remote get-url origin >/dev/null 2>&1; then
-      git remote set-url origin "$deploy_remote_url"
-    else
-      git remote add origin "$deploy_remote_url"
-    fi
-    remote_added=true
-  fi
+  remote_url="git@${host_alias}:${full_repo}.git"
 fi
 
-if [[ "$auto_create" == true ]]; then
-  [[ -n "$owner" ]] || err "--auto-create requires --owner"
-  need_cmd gh
+# Configure origin without overwriting an unrelated remote.
+info "Configuring origin"
 
-  if ! gh auth status >/dev/null 2>&1; then
-    err "GitHub CLI is not authenticated. Run: gh auth login"
-  fi
+if git remote get-url origin >/dev/null 2>&1; then
 
-  if gh repo view "$owner/$repo_name" >/dev/null 2>&1; then
-    echo "GitHub repo already exists: $owner/$repo_name"
-  else
-    gh repo create "$owner/$repo_name" --source . --remote origin "$visibility" --push
-    echo "GitHub repo created and initial push completed."
-    exit 0
-  fi
-fi
+  existing_origin="$(git remote get-url origin)"
 
-echo
-echo "Repository prepared at: $repo_dir"
-echo
-if [[ "$remote_added" == true ]]; then
-  echo "Remote origin: $(git remote get-url origin)"
+  case "$existing_origin" in
+    "git@github.com:${full_repo}.git"|\
+    "https://github.com/${full_repo}.git"|\
+    "https://github.com/${full_repo}"|\
+    "ssh://git@github.com/${full_repo}.git"|\
+    "$remote_url")
+      git remote set-url origin "$remote_url"
+      ;;
+    *)
+      err "origin already points to another repository:
+$existing_origin
+
+Resolve this manually before rerunning."
+      ;;
+  esac
+
 else
-  echo "No remote set yet. Re-run with --owner <github-username-or-org> to set origin."
+  git remote add origin "$remote_url"
+fi
+
+# Push branch to GitHub.
+if [[ "$push_changes" == true ]]; then
+
+  info "Pushing project to GitHub"
+
+  git push -u origin "$branch"
+
+  info "Push completed successfully"
+else
+  info "Push skipped (--no-push)"
 fi
 
 echo
-echo "Next steps:"
-if [[ "$auto_create" == false ]]; then
-  if [[ -n "$owner" ]]; then
-    cat <<EOF2
-1. Create the empty GitHub repository named '$repo_name' under '$owner'.
-2. Do not add a README, .gitignore, or license on GitHub.
-3. If you used --deploy-key, add the printed public key as a deploy key in the repo settings.
-4. Push with:
-   cd "$repo_dir"
-   git push -u origin main
-EOF2
-  else
-    cat <<EOF2
-1. Create the empty GitHub repository named '$repo_name'.
-2. Add the remote:
-   cd "$repo_dir"
-   git remote add origin git@github.com:YOUR_GITHUB_USERNAME/$repo_name.git
-3. Push with:
-   git push -u origin main
-EOF2
-  fi
+echo "=============================================="
+echo " GitHub repository setup complete"
+echo "=============================================="
+echo
+echo " Local path: $project_dir"
+echo " Repository: $full_repo"
+echo " Branch:     $branch"
+echo " Remote:     $(git remote get-url origin)"
+echo " GitHub URL: https://github.com/$full_repo"
+echo
+
+if [[ "$push_changes" == false ]]; then
+  echo "To push later:"
+  echo "  cd \"$project_dir\""
+  echo "  git push -u origin \"$branch\""
 fi
+

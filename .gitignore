@@ -13,3 +13,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Independently versioned team data repository
+/init_openclaw_team/AI_Team_Data/
